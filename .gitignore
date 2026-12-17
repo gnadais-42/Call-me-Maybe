@@ -31,7 +31,7 @@ dist/
 
 # Project-specific: generated at runtime, must not be committed per the
 # subject ("Do not include the output/ directory in your repository").
-data/
-
-# Provided by the school separately; copied in locally, not committed.
-llm_sdk/
+# data/input/ and llm_sdk/ must stay committed (subject, chapter VIII).
+# Do NOT ignore llm_sdk/: hatchling applies these rules when building it,
+# and ignoring it produces an empty llm_sdk wheel on `uv sync`.
+data/output/

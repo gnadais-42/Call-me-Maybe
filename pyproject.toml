@@ -23,7 +23,10 @@ dev = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
+# No python_version pin: mypy checks against the interpreter uv installed.
+# Pinning 3.10 makes mypy abort on numpy's stubs, which use 3.12-only syntax.
+# llm_sdk/ is provided as-is by the school and is not linted.
+exclude = ["^llm_sdk/"]
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true
@@ -31,8 +34,10 @@ disallow_untyped_defs = true
 check_untyped_defs = true
 
 [[tool.mypy.overrides]]
-# llm_sdk ships without type stubs; this keeps `make lint-strict`
-# (mypy --strict) from failing purely on that, independently of the
-# ignore_missing_imports default above.
-module = "llm_sdk.*"
+# llm_sdk ships without type stubs. Its names are treated as Any: without
+# follow_imports = skip, mypy (run from the project root) resolves
+# `llm_sdk` to the outer llm_sdk/ folder as an empty namespace package
+# and reports that Small_LLM_Model does not exist.
+module = ["llm_sdk", "llm_sdk.*"]
 ignore_missing_imports = true
+follow_imports = "skip"
