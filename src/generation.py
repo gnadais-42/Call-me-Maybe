@@ -81,7 +81,7 @@ def generate_function_call(
         else:
             logits = model.get_logits_from_input_ids(prompt_tokens + generated_tokens)
             masked_logits = ConstrainedDecoder.mask_logits(logits, allowed_tokens)
-            next_token = max(range(len(masked_logits)), key=lambda i: masked_logits[i])
+            next_token = ConstrainedDecoder.select_token(masked_logits)
 
         generated_tokens.append(next_token)
         machine.update(generated_tokens)

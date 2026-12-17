@@ -178,7 +178,10 @@ class NumberState(State):
         current = self._get_value(generated_tokens)
         allowed: list[int] = []
 
-        for token_id in self.context.token_text_cache:
+        # Only tokens made of number characters can ever pass the prefix
+        # check, so the ~151k-token vocabulary was pre-filtered once (see
+        # token_filters.is_number_token) down to those candidates.
+        for token_id in self.context.token_cache.number_token_ids:
             token_text = self.context.get_token_text(token_id)
             candidate = current + token_text
 

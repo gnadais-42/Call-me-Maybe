@@ -1,41 +1,79 @@
 import json
 
+from pydantic import BaseModel
+
 from .models import FunctionDefinition
+from .token_filters import is_number_token, is_string_token
 from .trie import TokenTrie
 from llm_sdk import Small_LLM_Model
 
-TokenCache = tuple[dict[int, str], dict[str, list[int]]]
+
+class TokenCache(BaseModel):
+    """Everything about the vocabulary that never changes during a run.
+
+    Attributes:
+        token_text: Token id -> its decoded text.
+        token_ids_by_text: Decoded text -> every token id with that text.
+        string_token_ids: Tokens that may be appended inside an open JSON
+            string (see token_filters.is_string_token).
+        string_token_ids_after_escape: The same, when the string so far
+            ends in an unfinished backslash escape.
+        number_token_ids: Tokens made only of number characters, the only
+            candidates NumberState needs to check.
+    """
+
+    token_text: dict[int, str]
+    token_ids_by_text: dict[str, list[int]]
+    string_token_ids: list[int]
+    string_token_ids_after_escape: list[int]
+    number_token_ids: list[int]
 
 
 def build_token_cache(model: Small_LLM_Model) -> TokenCache:
-    """Precompute the decoded text of every token in the vocabulary.
+    """Decode and classify every token in the vocabulary, once.
 
-    This calls decode() once per vocabulary entry (tens of thousands of
-    calls for a typical BPE vocabulary). The vocabulary never changes
-    across prompts within a run, so this is meant to be called *once per
-    process* and its result passed into every DecoderContext, rather than
-    rebuilt from scratch for every prompt -- turning an
-    O(num_prompts * vocab_size) cost into O(vocab_size).
+    This calls decode() once per vocabulary entry (about 151k for Qwen3)
+    and runs the per-token checks of token_filters on each one. The
+    vocabulary never changes across prompts, so this is meant to be called
+    *once per process* and its result passed into every DecoderContext.
+    The value states then only read precomputed lists at each generation
+    step, instead of re-testing the whole vocabulary every time.
 
     Returns:
-        A (token_text_cache, token_ids_by_text) pair: token id -> decoded
-        text, and the reverse mapping, decoded text -> every token id that
-        decodes to exactly that text.
+        The vocabulary cache shared by every prompt of the run.
     """
     path_to_file = model.get_path_to_vocab_file()
 
-    with open(path_to_file) as file:
+    with open(path_to_file, encoding="utf-8") as file:
         vocabulary = json.load(file)
 
-    token_text_cache: dict[int, str] = {}
+    token_text: dict[int, str] = {}
     token_ids_by_text: dict[str, list[int]] = {}
+    string_token_ids: list[int] = []
+    string_token_ids_after_escape: list[int] = []
+    number_token_ids: list[int] = []
 
     for token_id in vocabulary.values():
         text = model.decode([token_id])
-        token_text_cache[token_id] = text
+        token_text[token_id] = text
         token_ids_by_text.setdefault(text, []).append(token_id)
 
-    return token_text_cache, token_ids_by_text
+        if is_string_token(text, open_escape=False):
+            string_token_ids.append(token_id)
+
+        if is_string_token(text, open_escape=True):
+            string_token_ids_after_escape.append(token_id)
+
+        if is_number_token(text):
+            number_token_ids.append(token_id)
+
+    return TokenCache(
+        token_text=token_text,
+        token_ids_by_text=token_ids_by_text,
+        string_token_ids=string_token_ids,
+        string_token_ids_after_escape=string_token_ids_after_escape,
+        number_token_ids=number_token_ids,
+    )
 
 
 class DecoderContext:
@@ -45,8 +83,9 @@ class DecoderContext:
     natural language prompt. It owns:
 
     - the model handle,
-    - a cache mapping every vocabulary token id to its decoded text, and
-      the reverse mapping (text -> token ids). Callers processing more
+    - the vocabulary cache (decoded text of every token, the reverse
+      mapping, and the precomputed string/number token lists). Callers
+      processing more
       than one prompt should build this once via build_token_cache() and
       pass it in via `token_cache`, rather than let each DecoderContext
       rebuild it redundantly (see build_token_cache's docstring),
@@ -68,10 +107,12 @@ class DecoderContext:
         self.current_parameter: str | None = None
         self.generated_parameters: set[str] = set()
 
-        if token_cache is not None:
-            self.token_text_cache, self.token_ids_by_text = token_cache
-        else:
-            self.token_text_cache, self.token_ids_by_text = build_token_cache(model)
+        if token_cache is None:
+            token_cache = build_token_cache(model)
+
+        self.token_cache = token_cache
+        self.token_text_cache = token_cache.token_text
+        self.token_ids_by_text = token_cache.token_ids_by_text
 
     def get_function_trie(self) -> TokenTrie:
         """Build a trie over every candidate function's name (in tokens)."""

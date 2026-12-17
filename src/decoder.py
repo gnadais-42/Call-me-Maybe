@@ -1,4 +1,5 @@
-import math
+import numpy as np
+import numpy.typing as npt
 
 
 class ConstrainedDecoder:
@@ -6,17 +7,21 @@ class ConstrainedDecoder:
 
     This is the actual "constrained decoding" step described in the
     project: given the logits the model produced for every token in its
-    vocabulary, and the (much smaller) set of token ids the current
-    grammar state allows, every disallowed token's logit is set to
-    negative infinity so it can never be selected by an argmax (or any
-    other sampling strategy applied afterwards).
+    vocabulary, and the set of token ids the current grammar state allows,
+    every disallowed token's logit is set to negative infinity so it can
+    never be selected by an argmax (or any other sampling strategy applied
+    afterwards).
+
+    Both operations run on numpy arrays: a Python loop over the ~151k
+    vocabulary entries at every generation step was a measurable part of
+    each step's cost.
     """
 
     @staticmethod
     def mask_logits(
         logits: list[float],
         allowed_tokens: list[int],
-    ) -> list[float]:
+    ) -> npt.NDArray[np.float64]:
         """Return a copy of logits with every disallowed entry set to -inf.
 
         Args:
@@ -24,13 +29,24 @@ class ConstrainedDecoder:
             allowed_tokens: Token ids permitted as the next token.
 
         Returns:
-            A new list the same length as logits, safe to argmax over.
+            A new array the same length as logits, safe to argmax over.
         """
-        allowed = set(allowed_tokens)
+        scores = np.asarray(logits, dtype=np.float64)
+        allowed = np.asarray(allowed_tokens, dtype=np.int64)
 
-        masked: list[float] = []
-
-        for token_id, logit in enumerate(logits):
-            masked.append(logit if token_id in allowed else -math.inf)
+        masked = np.full(scores.shape, -np.inf, dtype=np.float64)
+        masked[allowed] = scores[allowed]
 
         return masked
+
+    @staticmethod
+    def select_token(masked_logits: npt.NDArray[np.float64]) -> int:
+        """Return the id of the highest-scoring token (greedy decoding).
+
+        Args:
+            masked_logits: Logits after mask_logits.
+
+        Returns:
+            The token id with the largest masked logit.
+        """
+        return int(np.argmax(masked_logits))
