@@ -2,15 +2,36 @@ from .State import State
 from .ParameterEndState import ParameterEndState
 from ..context import DecoderContext
 
+# Longest string value, in tokens, before the closing quote is forced. A
+# small model decoding greedily can fall into a repetition loop inside a
+# string (e.g. "aeiouA|aeiouI|aeiouA|..."), and nothing in the JSON
+# grammar would ever end it. Capping the length guarantees the value
+# still closes, so the output stays valid JSON and the run stays fast.
+MAX_STRING_TOKENS = 64
+
 
 class StringState(State):
     """Constrains generation to a valid JSON string.
 
     Unlike NumberState, a string has a natural terminator: an unescaped
-    closing quote. That means "stop" can simply be offered as one of the
-    normally-allowed tokens at every step (once not mid-escape), rather
-    than requiring the two-phase "detect the boundary, then force the
-    rest of a fixed string" trick NumberState needs.
+    closing quote. "Stop" is therefore offered as one more allowed token
+    at every step (once not mid-escape).
+
+    The closing quote can come in two forms:
+
+    - the bare `"` token, after which ParameterEndState writes the fixed
+      text that follows the value (`,\\n    "` or `\\n  }\\n}`);
+    - a merged token such as `",` or `",\\n`: the quote plus the *start*
+      of that same fixed text. The tokenizer usually writes the end of a
+      JSON string this way, so the model ranks these tokens far above the
+      bare `"`. Offering only the bare quote made the model keep writing
+      instead of stopping (e.g. "([aeiou])|([aeiou])|..." until the cap).
+      ParameterEndState is then told which part of the fixed text was
+      already emitted, and writes only the rest.
+
+    Any other token containing an unescaped quote (`")`, `">`, ...) is
+    never allowed: it would close the string and then add text the
+    grammar does not expect.
     """
 
     def __init__(
@@ -47,82 +68,83 @@ class StringState(State):
         return backslashes % 2 == 1
 
     @staticmethod
-    def _is_valid_escape(value: str) -> bool:
-        """Return True if every backslash-escape started in value is legal.
+    def _closing_quote_index(value: str) -> int | None:
+        """Return the index of the first unescaped quote in value, if any.
 
-        Scans from the start rather than only inspecting the very end:
-        checking the trailing backslash count of the *post-append*
-        candidate is not enough, because appending almost any single
-        character "resolves" a pending escape (the string no longer ends
-        in an odd run of backslashes) regardless of whether that character
-        was actually a legal escape code. `\\x` would slip through a
-        trailing-only check even though `x` is not a valid JSON escape.
+        Args:
+            value: The text generated since the string's opening quote.
+
+        Returns:
+            The index of the quote that closes the string, or None while
+            the string is still open.
         """
-        index = 0
-        length = len(value)
+        escaped = False
 
-        while index < length:
-            if value[index] == "\\":
-                if index + 1 >= length:
-                    # Trailing backslash: escape not resolved yet, but not
-                    # invalid either -- more text may still complete it.
-                    return True
+        for index, char in enumerate(value):
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                return index
 
-                if value[index + 1] not in '"\\/bfnrt':
-                    return False
+        return None
 
-                index += 2
-            else:
-                index += 1
+    def _get_closing_tokens(self) -> list[int]:
+        """Return every token that may close the string right now.
 
-        return True
+        That is the bare `"` token(s), plus each token whose text is `"`
+        followed by a non-empty, *strict* prefix of the fixed text that
+        comes after this value. A strict prefix leaves ParameterEndState
+        at least one token to write, so the hand-off works the same way
+        as after a bare quote.
 
-    @staticmethod
-    def _is_closing_quote(value: str) -> bool:
-        if not value.endswith('"'):
-            return False
+        Returns:
+            Token ids that end the string value.
+        """
+        end_text = self.context.get_parameter_end_text()
+        closing = list(self.context.get_token_ids('"'))
 
-        return not StringState._has_open_escape(value[:-1])
+        for length in range(1, len(end_text)):
+            closing.extend(self.context.get_token_ids('"' + end_text[:length]))
+
+        return closing
 
     def get_allowed_tokens(
         self,
         generated_tokens: list[int],
     ) -> list[int]:
+        """Return every token that keeps the value a valid JSON string.
+
+        Args:
+            generated_tokens: All tokens generated so far for this prompt.
+
+        Returns:
+            Token ids allowed next: tokens that keep the string open, plus
+            the closing tokens when not in the middle of an escape.
+        """
         current = self._get_value(generated_tokens)
-        allowed: list[int] = []
+        open_escape = self._has_open_escape(current)
 
-        for token_id in self.context.token_text_cache:
-            token_text = self.context.get_token_text(token_id)
-            candidate = current + token_text
+        # Length cap reached: close the string now (see MAX_STRING_TOKENS).
+        # Mid-escape, the escape is finished first, through the normal path.
+        value_length = len(self._get_value_tokens(generated_tokens))
+        if value_length >= MAX_STRING_TOKENS and not open_escape:
+            return self._get_closing_tokens()
 
-            # An unescaped quote closes the string.
-            if self._is_closing_quote(candidate):
-                continue
+        # Which tokens keep the string valid depends only on each token's
+        # text and on whether an escape is open, so both lists were built
+        # once for the whole vocabulary (see token_filters.is_string_token).
+        # Copied, because the closing tokens are appended below.
+        cache = self.context.token_cache
+        allowed = list(
+            cache.string_token_ids_after_escape
+            if open_escape
+            else cache.string_token_ids
+        )
 
-            # Don't allow invalid escape sequences.
-            if not self._is_valid_escape(candidate):
-                continue
-
-            # JSON strings cannot contain raw control characters.
-            if any(
-                ord(char) < 0x20
-                for char in token_text
-                if char not in "\n\t\r"
-            ):
-                continue
-
-            # Newlines, tabs and carriage returns must also be escaped.
-            if "\n" in token_text or "\r" in token_text or "\t" in token_text:
-                continue
-
-            allowed.append(token_id)
-
-        # If we're not currently in the middle of an escape,
-        # the closing quote is always a possible next token.
-        if not self._has_open_escape(current):
-            allowed.extend(
-                self.context.get_token_ids('"')
-            )
+        if not open_escape:
+            allowed.extend(self._get_closing_tokens())
 
         return allowed
 
@@ -130,12 +152,24 @@ class StringState(State):
         self,
         generated_tokens: list[int],
     ) -> State | None:
+        """Hand off to ParameterEndState once the closing quote is out.
+
+        Args:
+            generated_tokens: All tokens generated so far for this prompt.
+
+        Returns:
+            A ParameterEndState once the string is closed, else None.
+        """
         value = self._get_value(generated_tokens)
+        quote_index = self._closing_quote_index(value)
 
-        if self._is_closing_quote(value):
-            return ParameterEndState(
-                self.context,
-                len(generated_tokens),
-            )
+        if quote_index is None:
+            return None
 
-        return None
+        # Text a merged closing token already wrote after the quote,
+        # e.g. "," for `",`: ParameterEndState must not write it again.
+        return ParameterEndState(
+            self.context,
+            len(generated_tokens),
+            already_emitted=value[quote_index + 1:],
+        )
