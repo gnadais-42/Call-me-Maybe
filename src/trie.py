@@ -1,12 +1,21 @@
-class TrieNode:
-    """A single node in a TokenTrie."""
+"""A trie over token ids, used to restrict generation to known strings."""
 
-    def __init__(self) -> None:
-        self.children: dict[int, "TrieNode"] = {}
-        self.is_terminal: bool = False
+from pydantic import BaseModel, Field
 
 
-class TokenTrie:
+class TrieNode(BaseModel):
+    """A single node in a TokenTrie.
+
+    Attributes:
+        children: Next token id -> the node reached by that token.
+        is_terminal: True if the path to this node is a complete entry.
+    """
+
+    children: dict[int, "TrieNode"] = Field(default_factory=dict)
+    is_terminal: bool = False
+
+
+class TokenTrie(BaseModel):
     """A trie over sequences of token ids.
 
     Used whenever generation must be restricted to a closed set of known
@@ -16,8 +25,7 @@ class TokenTrie:
     continuations of what has been generated so far.
     """
 
-    def __init__(self) -> None:
-        self.root = TrieNode()
+    root: TrieNode = Field(default_factory=TrieNode)
 
     def insert(self, tokens: list[int]) -> None:
         """Insert one token sequence, marking its end as terminal."""

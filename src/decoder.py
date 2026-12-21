@@ -1,8 +1,11 @@
+"""Logit masking and token selection for constrained decoding."""
+
 import numpy as np
 import numpy.typing as npt
+from pydantic import BaseModel
 
 
-class ConstrainedDecoder:
+class ConstrainedDecoder(BaseModel):
     """Applies grammar constraints to raw model logits.
 
     This is the actual "constrained decoding" step described in the

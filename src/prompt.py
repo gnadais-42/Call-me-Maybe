@@ -1,3 +1,5 @@
+"""Building the text prompt given to the model."""
+
 from .models import FunctionDefinition
 
 

@@ -1,3 +1,6 @@
+"""Exception types for expected, user-facing errors."""
+
+
 class FunctionCallingError(Exception):
     """Base class for expected, user-facing errors in this project.
 

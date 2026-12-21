@@ -1,15 +1,25 @@
+"""Pydantic models for function definitions and generated calls."""
+
+from typing import Literal
+
 from pydantic import BaseModel
+
+# Every parameter type the grammar can generate a value for. Validating
+# against this list when the definitions file is loaded lets the parser
+# skip a function with an unsupported type (with a warning), instead of
+# crashing halfway through generating a call.
+ParameterType = Literal["string", "number", "integer", "boolean"]
 
 
 class Parameter(BaseModel):
     """Schema for a single function parameter.
 
     Attributes:
-        type: The JSON-schema-style type of the parameter, e.g. "string",
-            "number", or "boolean".
+        type: The JSON-schema-style type of the parameter: "string",
+            "number", "integer" or "boolean".
     """
 
-    type: str
+    type: ParameterType
 
 
 class ReturnType(BaseModel):

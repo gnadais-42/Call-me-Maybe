@@ -1,8 +1,58 @@
+"""Loading and validation of the input JSON files."""
+
 import json
+import sys
 from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
 
 from .errors import InputFileError
 from .models import FunctionDefinition
+
+
+def _describe_invalid_function(
+    index: int,
+    entry: Any,
+    error: ValidationError,
+) -> str:
+    """Build a one-line warning for a function definition that was skipped.
+
+    Args:
+        index: Position of the entry in the definitions array.
+        entry: The raw JSON entry that failed validation.
+        error: The validation error pydantic raised for it.
+
+    Returns:
+        A message naming the function (or its index, if it has no usable
+        name) and every reason it was rejected. An unsupported parameter
+        type is spelled out as such, e.g. "parameter 'm' has unsupported
+        type 'array'".
+    """
+    name = entry.get("name") if isinstance(entry, dict) else None
+    label = f"'{name}'" if isinstance(name, str) else f"at index {index}"
+
+    reasons: list[str] = []
+
+    for detail in error.errors():
+        location = detail["loc"]
+        is_parameter_type = (
+            len(location) == 3
+            and location[0] == "parameters"
+            and location[2] == "type"
+            and detail["type"] == "literal_error"
+        )
+
+        if is_parameter_type:
+            reasons.append(
+                f"parameter '{location[1]}' has unsupported type "
+                f"{detail['input']!r}"
+            )
+        else:
+            field = ".".join(str(part) for part in location) or "entry"
+            reasons.append(f"{field}: {detail['msg']}")
+
+    return f"skipping function {label}: " + "; ".join(reasons)
 
 
 def load_function_definitions(path: str) -> list[FunctionDefinition]:
@@ -12,12 +62,18 @@ def load_function_definitions(path: str) -> list[FunctionDefinition]:
         path: Path to a JSON file containing an array of function
             definitions (see functions_definition.json in the spec).
 
+    A definition that is invalid on its own (for example a parameter
+    type the grammar cannot generate, such as "array", or a missing
+    field) is skipped with a warning on stderr, so the other functions
+    can still be used. Only a file with no usable definition at all is
+    an error.
+
     Returns:
-        The parsed and validated function definitions.
+        The valid function definitions, in file order.
 
     Raises:
         InputFileError: If the file is missing, unreadable, not valid
-            JSON, or does not match the expected schema.
+            JSON, not a JSON array, or contains no valid definition.
     """
     file_path = Path(path)
 
@@ -41,14 +97,19 @@ def load_function_definitions(path: str) -> list[FunctionDefinition]:
 
     for index, entry in enumerate(data):
         try:
-            functions.append(FunctionDefinition(**entry))
-        except (TypeError, ValueError) as error:
-            raise InputFileError(
-                f"Invalid function definition at index {index} in {path}: {error}"
-            ) from error
+            functions.append(FunctionDefinition.model_validate(entry))
+        except ValidationError as error:
+            warning = _describe_invalid_function(index, entry, error)
+            print(f"Warning: {warning}", file=sys.stderr)
+
+    if not data:
+        raise InputFileError(f"Function definitions file {path} is empty.")
 
     if not functions:
-        raise InputFileError(f"Function definitions file {path} is empty.")
+        raise InputFileError(
+            f"Function definitions file {path} has no valid function "
+            f"definition ({len(data)} skipped, see the warnings above)."
+        )
 
     return functions
 

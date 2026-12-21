@@ -1,6 +1,8 @@
+"""Per-prompt decoding state, and the vocabulary cache built once per run."""
+
 import json
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from .models import FunctionDefinition
 from .token_filters import is_number_token, is_string_token
@@ -76,7 +78,7 @@ def build_token_cache(model: Small_LLM_Model) -> TokenCache:
     )
 
 
-class DecoderContext:
+class DecoderContext(BaseModel):
     """Shared state and helpers used by every state in the state machine.
 
     One DecoderContext (and therefore one StateMachine) is created per
@@ -95,24 +97,39 @@ class DecoderContext:
       back for another parameter or close the JSON object.
     """
 
+    # Small_LLM_Model is the SDK's own class, which pydantic cannot build a
+    # schema for: arbitrary types are only checked with isinstance().
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    model: Small_LLM_Model
+    functions: list[FunctionDefinition]
+    token_cache: TokenCache
+    selected_function: FunctionDefinition | None = None
+    current_parameter: str | None = None
+    generated_parameters: set[str] = Field(default_factory=set)
+
     def __init__(
         self,
         model: Small_LLM_Model,
         functions: list[FunctionDefinition],
         token_cache: TokenCache | None = None,
     ) -> None:
-        self.model = model
-        self.functions = functions
-        self.selected_function: FunctionDefinition | None = None
-        self.current_parameter: str | None = None
-        self.generated_parameters: set[str] = set()
+        """Set up the decoding state for one prompt.
 
+        Args:
+            model: The loaded language model.
+            functions: Every function the model may call.
+            token_cache: The vocabulary cache shared across prompts. Built
+                here when None.
+        """
         if token_cache is None:
             token_cache = build_token_cache(model)
 
-        self.token_cache = token_cache
-        self.token_text_cache = token_cache.token_text
-        self.token_ids_by_text = token_cache.token_ids_by_text
+        super().__init__(
+            model=model,
+            functions=functions,
+            token_cache=token_cache,
+        )
 
     def get_function_trie(self) -> TokenTrie:
         """Build a trie over every candidate function's name (in tokens)."""
@@ -157,7 +174,7 @@ class DecoderContext:
 
     def get_token_text(self, token_id: int) -> str:
         """Return the cached decoded text for a single token id."""
-        return self.token_text_cache[token_id]
+        return self.token_cache.token_text[token_id]
 
     def get_token_ids(self, text: str) -> list[int]:
         """Return every token id whose decoded text matches exactly.
@@ -166,7 +183,7 @@ class DecoderContext:
         Used by states that need to force a specific literal (e.g. the
         closing quote of a string) without hardcoding a token id.
         """
-        return self.token_ids_by_text.get(text, [])
+        return self.token_cache.token_ids_by_text.get(text, [])
 
     def get_parameter_end_text(self) -> str:
         """Return the fixed text that follows a just-completed parameter value.

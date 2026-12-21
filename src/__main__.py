@@ -1,3 +1,7 @@
+"""Command-line entry point: load the inputs, generate one function
+call per prompt, and write the results.
+"""
+
 import argparse
 import json
 import sys
@@ -7,12 +11,50 @@ from typing import Any
 from .errors import FunctionCallingError
 from .context import build_token_cache
 from .generation import generate_function_call
+from .models import FunctionDefinition
 from .parser import load_function_definitions, load_prompts
 from llm_sdk import Small_LLM_Model
 
 DEFAULT_FUNCTIONS_DEFINITION = "data/input/functions_definition.json"
 DEFAULT_INPUT = "data/input/function_calling_tests.json"
-DEFAULT_OUTPUT = "data/output/function_calling_results.json"
+DEFAULT_OUTPUT = "data/output/function_calls.json"
+
+
+def normalize_parameters(
+    function: FunctionDefinition | None,
+    parameters: dict[str, Any],
+) -> dict[str, Any]:
+    """Give each parameter value the Python type its declared type implies.
+
+    The grammar may let the model write a "number" value without a
+    fraction (`2`), which json.loads turns into an int. The subject's
+    expected output writes numbers as floats (`2.0`), so every value of a
+    "number" parameter is cast to float. "integer" values stay ints, and
+    every other type is already right.
+
+    Args:
+        function: The definition of the called function, or None if the
+            name matches none of them (parameters are then left as is).
+        parameters: The parameters decoded from the generated JSON.
+
+    Returns:
+        A new dict with the same keys, number values cast to float.
+    """
+    if function is None:
+        return dict(parameters)
+
+    normalized: dict[str, Any] = {}
+
+    for name, value in parameters.items():
+        parameter = function.parameters.get(name)
+        is_number = parameter is not None and parameter.type == "number"
+
+        if is_number and isinstance(value, int) and not isinstance(value, bool):
+            normalized[name] = float(value)
+        else:
+            normalized[name] = value
+
+    return normalized
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -66,6 +108,7 @@ def run(argv: list[str] | None = None) -> int:
     # cost into O(vocab_size). See context.build_token_cache.
     token_cache = build_token_cache(model)
 
+    functions_by_name = {function.name: function for function in functions}
     results: list[dict[str, Any]] = []
 
     for prompt in prompts:
@@ -78,12 +121,25 @@ def run(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             continue
+        except Exception as error:  # never let one prompt crash the run
+            print(
+                f"Warning: skipping prompt {prompt!r} due to an unexpected "
+                f"error ({type(error).__name__}): {error}",
+                file=sys.stderr,
+            )
+            continue
+
+        name = call.get("name")
+        parameters = normalize_parameters(
+            functions_by_name.get(name) if isinstance(name, str) else None,
+            call.get("parameters", {}),
+        )
 
         results.append(
             {
                 "prompt": prompt,
-                "name": call.get("name"),
-                "parameters": call.get("parameters", {}),
+                "name": name,
+                "parameters": parameters,
             }
         )
 

@@ -1,5 +1,12 @@
+"""Grammar state for the fixed text between a parameter name and its
+value.
+"""
+
+from pydantic import Field
+
 from .State import State
 from ..context import DecoderContext
+from ..errors import GenerationError
 from .StringState import StringState
 from .NumberState import NumberState
 from .BooleanState import BooleanState
@@ -16,7 +23,7 @@ class ParameterValuePrefixState(State):
     a single unbalanced quote instead of a proper opening/closing pair --
     invalid JSON despite "constrained" decoding.
 
-    For number-typed parameters, the trailing space is deliberately *not*
+    For number- and integer-typed parameters, the trailing space is deliberately *not*
     forced (`":` rather than `": `). JSON doesn't require it -- `"a":-2` is
     exactly as valid as `"a": -2` -- and forcing it as part of an isolated,
     context-free encode() call turned out to actively hurt: it consumes
@@ -31,15 +38,22 @@ class ParameterValuePrefixState(State):
     confidence in, rather than one we pre-committed it to.
     """
 
+    prefix: list[int] = Field(default_factory=list)
+
     def __init__(self, context: DecoderContext, start_position: int) -> None:
-        self.context = context
-        self.start_position = start_position
+        """Pick and pre-encode the prefix for the current parameter's type.
+
+        Args:
+            context: The shared decoder context for this prompt.
+            start_position: Index in the generated tokens where this prefix begins.
+        """
+        super().__init__(context=context, start_position=start_position)
 
         parameter_type = self._parameter_type()
 
         if parameter_type == "string":
             prefix_text = '": "'
-        elif parameter_type == "number":
+        elif parameter_type in ("number", "integer"):
             prefix_text = '":'
         else:
             prefix_text = '": '
@@ -47,6 +61,9 @@ class ParameterValuePrefixState(State):
         self.prefix = context.model.encode(prefix_text)[0].tolist()
 
     def _parameter_type(self) -> str | None:
+        """Return the current parameter's declared type, or None if no
+        function or parameter is selected.
+        """
         function = self.context.selected_function
         name = self.context.current_parameter
 
@@ -56,6 +73,7 @@ class ParameterValuePrefixState(State):
         return function.parameters[name].type
 
     def get_allowed_tokens(self, generated_tokens: list[int]) -> list[int]:
+        """Return the next token of the fixed text, or [] once it is all written."""
         position = len(generated_tokens) - self.start_position
 
         if position >= len(self.prefix):
@@ -64,6 +82,13 @@ class ParameterValuePrefixState(State):
         return [self.prefix[position]]
 
     def update(self, generated_tokens: list[int]) -> State | None:
+        """Hand off to the value state for the parameter's type once the
+        prefix is written.
+
+        Raises:
+            RuntimeError: If no function or parameter is selected.
+            GenerationError: If the type has no value state.
+        """
         position = len(generated_tokens) - self.start_position
 
         if position < len(self.prefix):
@@ -83,10 +108,11 @@ class ParameterValuePrefixState(State):
                 len(generated_tokens),
             )
 
-        if parameter_type == "number":
+        if parameter_type in ("number", "integer"):
             return NumberState(
                 self.context,
                 len(generated_tokens),
+                integer=parameter_type == "integer",
             )
 
         if parameter_type == "boolean":
@@ -95,6 +121,8 @@ class ParameterValuePrefixState(State):
                 len(generated_tokens),
             )
 
-        raise ValueError(
+        # Unreachable for validated definitions (models.ParameterType);
+        # raised as a GenerationError so it is reported, never a crash.
+        raise GenerationError(
             f"Unsupported parameter type: {parameter_type}"
         )

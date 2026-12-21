@@ -1,3 +1,7 @@
+"""The state machine that runs the JSON grammar for one prompt."""
+
+from pydantic import BaseModel
+
 from .models import FunctionDefinition
 from .context import DecoderContext, TokenCache
 from .states.State import State
@@ -5,7 +9,7 @@ from .states.StartState import StartState
 from llm_sdk import Small_LLM_Model
 
 
-class StateMachine:
+class StateMachine(BaseModel):
     """Drives the constrained-decoding grammar for a single prompt.
 
     Owns a DecoderContext (the shared, mutable state used across every
@@ -16,14 +20,25 @@ class StateMachine:
     segment completes.
     """
 
+    context: DecoderContext
+    state: State
+
     def __init__(
         self,
         model: Small_LLM_Model,
         functions: list[FunctionDefinition],
         token_cache: TokenCache | None = None,
     ) -> None:
-        self.context = DecoderContext(model, functions, token_cache)
-        self.state: State = StartState(self.context)
+        """Create the decoder context and start in StartState.
+
+        Args:
+            model: The loaded language model.
+            functions: Every function the model may call.
+            token_cache: The vocabulary cache shared across prompts. Built
+                by the context when None.
+        """
+        context = DecoderContext(model, functions, token_cache)
+        super().__init__(context=context, state=StartState(context))
 
     def get_allowed_tokens(self, generated_tokens: list[int]) -> list[int]:
         """Return the token ids allowed as the next generated token."""

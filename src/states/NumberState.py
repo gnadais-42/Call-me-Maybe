@@ -1,3 +1,7 @@
+"""Grammar state for number and integer parameter values."""
+
+from pydantic import PrivateAttr
+
 from .State import State
 from ..context import DecoderContext
 
@@ -22,29 +26,48 @@ class NumberState(State):
     stop. Once that boundary token is chosen, the state forces the rest of
     that fixed text itself (the same way SuffixState/ParameterPrefixState
     force their own fixed text) before handing off.
+
+    For "integer" parameters the same grammar is used, minus the fraction
+    and exponent parts: no `.`, `e` or `E` is ever allowed.
     """
+
+    integer: bool = False
+
+    # Bookkeeping for the fixed text forced after the value.
+    _closing_tokens: list[int] = PrivateAttr(default_factory=list)
+    _closing_start: int | None = PrivateAttr(default=None)
+    _done: bool = PrivateAttr(default=False)
 
     def __init__(
         self,
         context: DecoderContext,
         start_position: int,
+        integer: bool = False,
     ) -> None:
-        self.context = context
-        self.start_position = start_position
-        self._closing_tokens: list[int] = []
-        self._closing_start: int | None = None
-        self._done = False
+        """Start a number value.
+
+        Args:
+            context: The shared decoder context for this prompt.
+            start_position: Index in the generated tokens where the value
+                begins.
+            integer: Restrict the value to a whole number (no fraction or
+                exponent), for "integer" parameters.
+        """
+        super().__init__(context=context, start_position=start_position)
+        self.integer = integer
 
     def _get_value_tokens(
         self,
         generated_tokens: list[int],
     ) -> list[int]:
+        """Return the tokens generated since the value began."""
         return generated_tokens[self.start_position:]
 
-    def _get_value(
+    def _value_text(
         self,
         generated_tokens: list[int],
     ) -> str:
+        """Return the decoded text of the value generated so far."""
         tokens = self._get_value_tokens(generated_tokens)
         return self.context.decode_tokens(tokens)
 
@@ -164,6 +187,13 @@ class NumberState(State):
         self,
         generated_tokens: list[int],
     ) -> list[int]:
+        """Return the tokens that keep the value a valid number prefix.
+
+        While the fixed text after the value is being forced, return only
+        its next token. When the value is already a complete number, also
+        allow the first token of that fixed text, so the model can choose
+        to stop.
+        """
         if self._done:
             return []
 
@@ -175,7 +205,7 @@ class NumberState(State):
 
             return [self._closing_tokens[position]]
 
-        current = self._get_value(generated_tokens)
+        current = self._value_text(generated_tokens)
         allowed: list[int] = []
 
         # Only tokens made of number characters can ever pass the prefix
@@ -183,6 +213,11 @@ class NumberState(State):
         # token_filters.is_number_token) down to those candidates.
         for token_id in self.context.token_cache.number_token_ids:
             token_text = self.context.get_token_text(token_id)
+
+            # Integers have no fraction or exponent part.
+            if self.integer and any(char in ".eE" for char in token_text):
+                continue
+
             candidate = current + token_text
 
             if self._is_valid_prefix(candidate):
@@ -200,6 +235,13 @@ class NumberState(State):
         self,
         generated_tokens: list[int],
     ) -> State | None:
+        """Detect when the model stops the number, and finish the parameter
+        once the fixed text after it is written.
+
+        Returns:
+            A ParameterNameState when parameters remain, otherwise None.
+            Also None while the value or the fixed text is in progress.
+        """
         if self._done:
             return None
 
@@ -232,11 +274,18 @@ class NumberState(State):
         return None
 
     def _get_closing_tokens(self) -> list[int]:
+        """Return the tokens of the fixed text that follows the value."""
         closing_text = self.context.get_parameter_end_text()
         tokens: list[int] = self.context.model.encode(closing_text)[0].tolist()
         return tokens
 
     def _finish_parameter(self, generated_tokens: list[int]) -> State | None:
+        """Mark the current parameter as generated and move to the next one.
+
+        Returns:
+            A ParameterNameState for the next parameter, or None when no
+            parameter remains (this state is then done).
+        """
         if self.context.current_parameter is not None:
             self.context.generated_parameters.add(self.context.current_parameter)
             self.context.current_parameter = None

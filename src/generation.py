@@ -1,3 +1,5 @@
+"""The token-by-token generation loop for one prompt."""
+
 import json
 from typing import Any
 

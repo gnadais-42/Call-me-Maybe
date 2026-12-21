@@ -1,3 +1,7 @@
+"""Grammar state for the fixed text after a parameter value."""
+
+from pydantic import Field, PrivateAttr
+
 from .State import State
 from ..context import DecoderContext
 from ..errors import GenerationError
@@ -24,6 +28,9 @@ class ParameterEndState(State):
     forced here (see `already_emitted`).
     """
 
+    forced: list[int] = Field(default_factory=list)
+    _has_remaining_parameters: bool = PrivateAttr(default=False)
+
     def __init__(
         self,
         context: DecoderContext,
@@ -43,8 +50,7 @@ class ParameterEndState(State):
             GenerationError: If already_emitted is not a prefix of the
                 fixed text, which would mean a grammar bug upstream.
         """
-        self.context = context
-        self.start_position = start_position
+        super().__init__(context=context, start_position=start_position)
 
         if context.current_parameter is not None:
             context.generated_parameters.add(context.current_parameter)
@@ -60,13 +66,14 @@ class ParameterEndState(State):
             )
 
         remaining_text = forced_text[len(already_emitted):]
-        self.forced: list[int] = (
+        self.forced = (
             context.model.encode(remaining_text)[0].tolist()
             if remaining_text
             else []
         )
 
     def get_allowed_tokens(self, generated_tokens: list[int]) -> list[int]:
+        """Return the next token of the fixed text, or [] once it is all written."""
         position = len(generated_tokens) - self.start_position
 
         if position >= len(self.forced):
@@ -75,6 +82,12 @@ class ParameterEndState(State):
         return [self.forced[position]]
 
     def update(self, generated_tokens: list[int]) -> State | None:
+        """Loop back to ParameterNameState if parameters remain.
+
+        Returns:
+            The next ParameterNameState, or None while the fixed text is
+            in progress or when no parameter remains (generation is over).
+        """
         position = len(generated_tokens) - self.start_position
 
         if position < len(self.forced):

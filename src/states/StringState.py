@@ -1,3 +1,5 @@
+"""Grammar state for string parameter values."""
+
 from .State import State
 from .ParameterEndState import ParameterEndState
 from ..context import DecoderContext
@@ -39,24 +41,34 @@ class StringState(State):
         context: DecoderContext,
         start_position: int,
     ) -> None:
-        self.context = context
-        self.start_position = start_position
+        """Start a string value, right after its opening quote.
+
+        Args:
+            context: The shared decoder context for this prompt.
+            start_position: Index in the generated tokens where this value begins.
+        """
+        super().__init__(context=context, start_position=start_position)
 
     def _get_value_tokens(
         self,
         generated_tokens: list[int],
     ) -> list[int]:
+        """Return the tokens generated since the value began."""
         return generated_tokens[self.start_position:]
 
-    def _get_value(
+    def _value_text(
         self,
         generated_tokens: list[int],
     ) -> str:
+        """Return the decoded text of the value generated so far."""
         tokens = self._get_value_tokens(generated_tokens)
         return self.context.decode_tokens(tokens)
 
     @staticmethod
     def _has_open_escape(value: str) -> bool:
+        """Return True if value ends in an odd number of backslashes, meaning
+        an escape is still waiting for its character.
+        """
         backslashes = 0
 
         for char in reversed(value):
@@ -123,7 +135,7 @@ class StringState(State):
             Token ids allowed next: tokens that keep the string open, plus
             the closing tokens when not in the middle of an escape.
         """
-        current = self._get_value(generated_tokens)
+        current = self._value_text(generated_tokens)
         open_escape = self._has_open_escape(current)
 
         # Length cap reached: close the string now (see MAX_STRING_TOKENS).
@@ -160,7 +172,7 @@ class StringState(State):
         Returns:
             A ParameterEndState once the string is closed, else None.
         """
-        value = self._get_value(generated_tokens)
+        value = self._value_text(generated_tokens)
         quote_index = self._closing_quote_index(value)
 
         if quote_index is None:

@@ -45,7 +45,7 @@ def main() -> None:
     for _ in range(200):
         just_entered_number_state = (
             type(machine.state).__name__ == "NumberState"
-            and len(generated) == machine.state.start_position  # type: ignore[attr-defined]
+            and len(generated) == machine.state.start_position
         )
         if just_entered_number_state:
             break
