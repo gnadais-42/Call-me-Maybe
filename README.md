@@ -1,4 +1,4 @@
-*This project has been created as part of the 42 curriculum by <login1>.*
+*This project has been created as part of the 42 curriculum by gnadais.*
 
 # call me maybe — Function calling via constrained decoding
 
@@ -6,293 +6,336 @@
 
 This project turns natural language requests ("What is the sum of 2 and 3?")
 into structured function calls (`{"name": "fn_add_numbers", "parameters":
-{"a": 2, "b": 3}}`) using a small local LLM (Qwen/Qwen3-0.6B). Rather than
-hoping the model produces valid JSON when prompted, generation is driven
-token-by-token through a grammar-aware state machine that restricts, at
-every step, which tokens the model is even allowed to choose from. The
-result is 100% syntactically and schema-valid JSON, regardless of how
-reliable the underlying model would be left to its own devices.
+{"a": 2.0, "b": 3.0}}`) using a small local LLM (Qwen/Qwen3-0.6B). Rather
+than hoping the model produces valid JSON when prompted, generation is
+driven token by token through a grammar-aware state machine that restricts,
+at every step, which tokens the model is even allowed to choose from. The
+result is always syntactically valid JSON that matches the function
+definitions, however unreliable the model would be on its own.
 
 ## Instructions
 
-```bash
-# 1. Copy the school-provided llm_sdk package into the project root,
-#    next to src/ (not committed to this repository).
-cp -r /path/to/llm_sdk .
+Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/). The school's
+`llm_sdk/` package and the `data/input/` files are committed with the
+project, as the subject requires; only `data/output/` is git-ignored.
 
-# 2. Install dependencies.
+```bash
+# 1. Install dependencies (also installs the local llm_sdk package).
 make install        # runs `uv sync`
 
-# 3. Run against the example data in data/input/.
+# 2. Run against the files in data/input/.
 make run            # runs `uv run python -m src`
 
 # Or with explicit paths:
 uv run python -m src \
   --functions_definition data/input/functions_definition.json \
   --input data/input/function_calling_tests.json \
-  --output data/output/function_calling_results.json
+  --output data/output/function_calls.json
 ```
+
+Every argument is optional; the defaults are the paths shown above. The
+first run downloads the Qwen3-0.6B weights from Hugging Face.
 
 Other Makefile targets: `make debug` (runs under pdb), `make lint` /
 `make lint-strict` (flake8 + mypy), `make clean` (removes caches and
-`data/output/`).
+`data/output/`). The linters skip `llm_sdk/`, which is provided as-is.
 
 ## Algorithm explanation
 
 Generation is driven by a `StateMachine` (`src/state_machine.py`) whose
-current `State` (`src/states/`) decides, at every single generated token,
-exactly which token ids are grammatically legal right now
-(`get_allowed_tokens`) and whether the current grammar segment is finished
-(`update`). The main loop (`src/generation.py`) repeats:
+current `State` (`src/states/`) decides, at every generated token, exactly
+which token ids are grammatically legal right now (`get_allowed_tokens`)
+and whether the current grammar segment is finished (`update`). The main
+loop (`src/generation.py`) repeats:
 
 1. Ask the current state which token ids are legal.
-2. Ask the model (`get_logits_from_input_ids`) for logits over its entire
-   vocabulary.
-3. Mask every illegal token's logit to `-inf` (`ConstrainedDecoder`).
-4. Pick the highest-scoring legal token (argmax over the masked logits).
-5. Append it, let the state machine advance, and repeat.
+2. If exactly one token is legal, append it without calling the model.
+3. Otherwise ask the model (`get_logits_from_input_ids`) for logits over
+   its whole vocabulary.
+4. Set every illegal token's logit to `-inf` (`ConstrainedDecoder`, with
+   numpy).
+5. Pick the highest-scoring legal token (argmax over the masked logits).
+6. Append it, let the state machine advance, and repeat.
 
-The loop stops the moment the current state has nothing left it permits —
-at that point the generated tokens already form one complete, valid JSON
-object, by construction rather than by luck.
+The loop stops when the current state has nothing left it permits. At that
+point the generated tokens already form one complete, valid JSON object,
+by construction rather than by luck.
 
-States fall into three categories:
+The states run in this order, looping back to `ParameterNameState` once
+per remaining parameter:
+
+```text
+StartState                 {\n  "name": "
+FunctionNameState          fn_add_numbers
+SuffixState                ",\n  "parameters": {\n
+ParameterPrefixState           "
+ParameterNameState         a
+ParameterValuePrefixState  ":
+NumberState / StringState / BooleanState   the value
+ParameterEndState          ,\n    "   (next parameter)   or   \n  }\n}   (done)
+```
+
+States fall into three groups:
 
 - **Fixed text** (`StartState`, `SuffixState`, `ParameterPrefixState`,
-  `ParameterValuePrefixState`, the loop-back/close branch of
-  `ParameterEndState`): the surrounding JSON punctuation never varies, so
-  exactly one token id is legal at each position — the next token of a
-  pre-encoded literal string.
+  `ParameterValuePrefixState`, `ParameterEndState`): the JSON punctuation
+  around the values never varies, so exactly one token id is legal at each
+  position: the next token of a pre-encoded literal.
 - **Closed vocabulary via `TokenTrie`** (`FunctionNameState`,
   `ParameterNameState`, `BooleanState`): the model must choose among a
-  small, known set of strings (function names, remaining parameter names,
-  `true`/`false`). The trie restricts legal continuations to exactly the
-  paths of valid entries; the model's own logits, masked to those paths,
-  decide which one is actually taken.
-- **Grammar-checked free text** (`NumberState`, `StringState`): there's no
-  small fixed set of valid numbers or strings, so instead, every token in
-  the vocabulary is checked individually: would appending its text keep
-  the value a valid JSON number/string *prefix*? Only tokens that pass are
-  allowed.
+  small, known set of strings (function names, the parameter names not
+  generated yet, `true`/`false`). The trie allows exactly the paths of
+  valid entries; the model's own logits, masked to those paths, decide
+  which one is taken.
+- **Grammar-checked free text** (`NumberState`, `StringState`): there is no
+  small fixed set of valid numbers or strings, so each candidate token is
+  checked instead: would appending its text keep the value a valid JSON
+  number or string? Only tokens that pass are allowed.
 
-A `DecoderContext` (`src/context.py`) is shared across every state for one
-prompt: it caches every vocabulary token's decoded text up front (so
-states don't call `decode` per candidate at every step), and tracks which
-function was selected and which parameters have already been generated,
-so the grammar knows whether to loop back for another parameter or close
-the object.
+A `DecoderContext` (`src/context.py`) is shared by every state for one
+prompt. It tracks which function was selected and which parameters have
+already been generated, so the grammar knows whether to loop back for
+another parameter or close the object. It also holds the vocabulary cache
+(`TokenCache`), built once per run: the decoded text of all ~151k tokens,
+and the precomputed lists of tokens that can appear inside a string or a
+number (`src/token_filters.py`).
 
-Choosing *which* function and *which* argument values, however, is still
-entirely the model's decision: the trie/prefix-check machinery only ever
-restricts the token *set* on offer; masked logits are what the model
-actually picks from. A `build_function_selection_prompt` (`src/prompt.py`)
-gives the model natural-language context (the user's request, plus every
-candidate function's name/description/parameter types) before generation
-starts, so it has something to reason about at each of those decision
-points.
+Choosing *which* function and *which* argument values is still entirely
+the model's decision: the grammar only restricts the set of tokens on
+offer, and the masked logits are what the model picks from.
+`build_function_selection_prompt` (`src/prompt.py`) gives the model the
+user's request and every function's name, description and parameter types
+before generation starts.
+
+### Supported parameter types
+
+| Type | Generated as |
+| --- | --- |
+| `string` | a JSON string, with escapes checked |
+| `number` | a JSON number, written as a float (`2.0`) |
+| `integer` | a JSON number with no fraction or exponent (`3`) |
+| `boolean` | `true` or `false` |
+
+A function definition with any other type (for example `array` or
+`object`), or one that is otherwise invalid, is skipped with a warning
+that names the function and the problem; the other functions are still
+used. The program only stops, with a clear `Error:` message, if no valid
+function is left, or if an input file is missing, unreadable, not valid
+JSON or not a JSON array.
 
 ## Design decisions
 
 - **One `DecoderContext`/`StateMachine` per prompt.** Function selection
   and parameter bookkeeping (`selected_function`, `generated_parameters`)
-  are inherently per-request state; creating them fresh avoids any
-  cross-prompt leakage.
-- **Pydantic only for actual data models** (`FunctionDefinition`,
-  `Parameter`, `ReturnType`, `FunctionCall`). The `State` classes are
-  behaviour, not data, so they aren't pydantic models — validating the
-  grammar's internal bookkeeping wouldn't add anything a data model is
-  meant to provide.
-- **Numbers need an explicit "stop" option; strings don't.** A string has
-  a natural terminator (the closing quote), so "stop" can simply be one
-  of the normally-offered tokens. A JSON number has no such character —
-  `"4"` is already a complete, valid number, but so is `"42"` — so
-  `NumberState` explicitly offers the first token of whatever comes next
-  (a comma or a closing brace) as one more legal choice once the value is
-  already complete, and lets the model's logits decide whether to keep
-  extending it or stop. See "Challenges faced" below.
-- **`get_parameter_end_text` on `DecoderContext`.** Both `NumberState`
-  (to preview the "stop" option) and `ParameterEndState` (to actually
-  force it) need to compute the same "what comes after this parameter"
-  text. Factoring it out keeps that logic in one place instead of
-  duplicating the remaining-parameters check.
-- **Boolean support was added.** The provided spec mentions boolean as a
-  possible argument type, but no `BooleanState` existed. Since `true` and
-  `false` are a closed two-entry set, it reuses the same `TokenTrie`
-  pattern as function/parameter name selection rather than inventing a
-  new mechanism.
+  are per-request state; creating them fresh avoids any leakage between
+  prompts. Only the vocabulary cache, which never changes, is shared.
+- **Every class is a pydantic model**, as the subject requires: the data
+  models (`FunctionDefinition`, `Parameter`, `ReturnType`, `FunctionCall`,
+  `TokenCache`) and also `DecoderContext`, `StateMachine`,
+  `ConstrainedDecoder`, `TokenTrie`, `TrieNode` and every `State`. Each
+  class declares its attributes as fields (or `PrivateAttr` for internal
+  bookkeeping) and keeps a positional `__init__`, so states are still
+  created as `StringState(context, start)`. The only exceptions are the
+  error classes in `src/errors.py`: an exception must inherit from
+  `Exception`, which conflicts with `BaseModel`.
+- **Numbers need an explicit "stop" option.** A JSON number has no
+  terminating character: `4` is already a complete number, but so is
+  `42`. So once the value is complete, `NumberState` also offers the first
+  token of whatever comes next (a comma or the closing braces) and lets
+  the model's logits decide whether to keep extending the number or stop.
+- **Strings may close with a merged token.** Qwen's tokenizer usually
+  writes the end of a JSON string as one token, such as `",` or `"\n`,
+  and ranks a bare `"` very low at that point. `StringState` therefore
+  accepts a closing token whose text after the quote is the start of the
+  fixed text that comes next, and `ParameterEndState` only forces the
+  rest. Any other token containing an unescaped quote is never allowed. A
+  64-token cap per string (`MAX_STRING_TOKENS`) forces the string closed
+  as a safety net.
+- **Per-token checks run once, not at every step.** Whether a token can
+  appear inside a string or a number depends only on its own text, so
+  those checks run once at startup (`token_filters.py`), and each step
+  only reads the precomputed lists.
+- **Validate types when loading.** `Parameter.type` only accepts the four
+  types the grammar can generate, so an unsupported type is found and
+  reported before the model is even loaded, instead of failing halfway
+  through a call.
+- **Number values are cast to `float` when writing the output.** The model
+  may write `2` for a `number` parameter, which `json.loads` reads as an
+  int; the output writes `2.0`, like the subject's example. `integer`
+  values stay ints.
+- **One failing prompt never stops the run.** Any error while generating
+  one prompt is reported as a warning and that prompt is skipped.
 
-## Performance and reliability
+## Performance analysis
 
-- **100% valid JSON is structural, not probabilistic.** Every token
-  emitted is one the grammar explicitly allowed; there is no path through
-  the state machine that reaches an unparseable result. `generate_function_call`
-  still wraps the final `json.loads` in a defensive check (raising
-  `GenerationError` rather than crashing) in case of an unexpected
-  interaction with tokenizer edge cases, but this should be unreachable
-  in practice.
-- **Skipping the model call for forced tokens is what actually mattered
-  for speed.** The first hypothesis tried was that `DecoderContext`'s
-  per-prompt vocabulary-decoding cache (see `build_token_cache`) was the
-  bottleneck, since it was originally rebuilt from scratch for every
-  prompt; sharing it across prompts turned out to change runtime by
-  essentially nothing (measured: 1:54 before, 1:54 after, on 5 prompts
-  against the real Qwen3-0.6B model). The actual cost was the number of
-  *model forward passes*: most of a typical output is grammar-forced
-  literal JSON punctuation (`{\n  "name": "`, `",\n  "parameters": {\n`,
-  the parameter prefixes, the closing braces...) where `get_allowed_tokens`
-  returns exactly one legal token id -- there was never a real decision
-  for the model to make, yet the original loop queried a full forward
-  pass anyway, every single step. `generate_function_call` now skips the
-  model call whenever exactly one token is legal and appends it directly;
-  masking would have forced that exact token regardless of the model's
-  actual logits, so this changes nothing about the result, only how many
-  times the model is actually invoked. `tests/test_integration.py::test_forced_tokens_skip_the_model_call`
-  asserts this directly, by spying on the number of calls made.
-- **A `MAX_GENERATED_TOKENS` safety cap** (`src/generation.py`) guarantees
-  the process can never hang indefinitely even if a grammar edge case were
-  found later; it raises `GenerationError`, which is caught per-prompt so
-  one bad prompt doesn't abort the whole batch.
-- **Function selection accuracy** depends entirely on the underlying
-  model's ability to match the natural language request to the right
-  function name/parameters given the context in `build_function_selection_prompt`
-  — constrained decoding guarantees the *shape* of the output, not its
-  semantic correctness. See "Testing strategy" for how the two concerns
-  are tested separately.
-- **Measured against the real model:** all 5 example prompts produced
-  correct, valid output (`fn_add_numbers` with correctly extracted
-  multi-digit arguments, `fn_greet`, `fn_reverse_string`) in under 2
-  minutes total, comfortably inside the "under 5 minutes" requirement.
+- **Valid JSON is structural, not probabilistic.** Every token emitted is
+  one the grammar allowed; no path through the state machine leads to an
+  unparseable result. `generate_function_call` still checks the final
+  `json.loads` and raises `GenerationError` instead of crashing, in case
+  of a tokenizer edge case.
+- **Measured with the real model** (Qwen3-0.6B on CPU, under WSL): the 11
+  prompts in `data/input/` take about 2 minutes in total, inside the
+  subject's 5-minute limit, and all 11 results are correct.
+- **Where the time goes.** About 70% of the time is the model's forward
+  passes. Each call to `get_logits_from_input_ids` processes the whole
+  prompt again (the SDK keeps no cache between calls), so each decision
+  costs about 1.5 s and grows with the prompt length.
+- **What made it faster:**
+  - Skipping the model call when only one token is legal. Most of the
+    output is fixed punctuation (`{\n  "name": "`, the parameter
+    prefixes, the closing braces), where there is no decision to make.
+  - Precomputing the string and number token lists, and masking with
+    numpy. Before, every step tested all ~151k tokens in pure Python;
+    Python overhead per prompt went from about 9 s to about 0.2 s.
+- **Safety caps:** `MAX_GENERATED_TOKENS` (512) in `src/generation.py`
+  guarantees that a prompt can never run forever; it raises
+  `GenerationError`, which is caught per prompt. `MAX_STRING_TOKENS` (64)
+  closes a string that runs too long.
+- **Accuracy** depends on the model matching the request to the right
+  function and values. Constrained decoding guarantees the *shape* of the
+  output, not its meaning.
 
 ## Challenges faced
 
-- **Numbers have no terminator.** The most subtle bug in this project:
-  `"4"` is already a complete JSON number, so naively transitioning out of
-  `NumberState` the instant the value becomes valid would stop every
-  number after its first digit. Fixed by offering the "what comes next"
-  boundary token as an explicit extra choice once the value is already
-  complete, and letting the model choose between continuing and stopping.
+- **Numbers have no terminator.** Leaving `NumberState` as soon as the
+  value was valid stopped every number after its first digit. Fixed with
+  the explicit "stop" option described above.
 - **Missing opening quote for string values.** `ParameterValuePrefixState`
-  originally forced `'": '` regardless of parameter type and handed off to
-  `StringState`, which only ever emits a *closing* quote — string values
-  came out with a single, unbalanced quote and invalid JSON. Fixed by
-  making the forced prefix type-aware: `'": "'` (with the opening quote)
-  specifically for string parameters.
-- **Invalid escape sequences weren't actually rejected.** The original
-  escape-validity check inspected the *already-concatenated* candidate
-  string's trailing backslash count, which "resolves" the instant any
-  single character is appended after a backslash — so `\x` (not a legal
-  JSON escape) was never actually filtered out. Fixed by scanning the
-  whole candidate string from the start instead of only its tail.
-- **A missing case in the exponent grammar.** `_is_valid_prefix` rejected
-  perfectly valid numbers like `"1e+5"`, because the sign-handling branch
-  for scientific notation never accounted for digits following the sign.
-  Caught by a small table-driven unit test before it ever reached the
-  model.
-- **Known limitation, not fixed:** if one function's name is a strict
-  prefix of another's, `FunctionNameState` commits to the shorter name the
-  instant it becomes reachable-terminal, even if a longer valid name is
-  still reachable in the trie. Not an issue for the provided example
-  function sets, but a stricter implementation would need to keep both
-  options open until the trie actually forks or dead-ends.
-- **A wrong first guess at the performance bottleneck.** Measured against
-  the real model, 5 prompts took 1:54. The first hypothesis was that
-  `DecoderContext`'s per-prompt vocabulary-decode cache was the cause, so
-  it was refactored to build once per process and be shared across
-  prompts. Runtime didn't change at all (1:54, ±0.2s). Re-examining the
-  generation loop instead of the cache revealed the real cost: a full
-  model forward pass was being spent on every single forced literal
-  token, even when the grammar already left only one legal choice.
-  Skipping the model call in that case (kept behaviourally identical,
-  since masking would have forced that same token anyway) is what
-  actually mattered. Worth remembering: a plausible-sounding hypothesis
-  about where time goes should still be measured, not assumed.
+  originally forced `": ` for every type, and `StringState` only ever
+  emits the closing quote, so strings came out unbalanced. Fixed by making
+  the prefix type-aware: `": "` for strings.
+- **Invalid escapes weren't rejected.** The escape check only looked at
+  the trailing backslashes of the candidate, which "resolve" as soon as
+  any character follows, so `\x` got through. Fixed by scanning the escape
+  state from the start of the value.
+- **A missing case in the exponent grammar.** Valid numbers like `1e+5`
+  were rejected because digits after the exponent sign weren't handled.
+- **Regex prompts never finished.** Two problems in a row:
+  - `StringState` accepted tokens with a quote *inside* them, such as
+    `",`. The model closed the string in its own eyes, the grammar didn't,
+    and generation ran on to the 512-token cap.
+  - Banning those tokens made it worse. With only a bare `"` left to close
+    a string, and the model ranking it very low, the model kept writing
+    and looped (`([aeiou])|([aeiou])|...`).
+
+  The fix was to allow exactly the merged closing tokens that match the
+  fixed text that follows (see Design decisions).
+- **Slow runs.** A first full run of the 11 prompts was stopped after 26
+  minutes. Profiling showed two costs: the model's forward passes, and
+  pure-Python scans of the whole vocabulary at every step. The second
+  one was removed by precomputing the token lists.
+- **An empty `llm_sdk` install.** `.gitignore` used to ignore `llm_sdk/`,
+  and the build backend (hatchling) applies `.gitignore` when building
+  the local package, so `uv sync` installed an empty `llm_sdk`. Only
+  `data/output/` is ignored now.
+- **Known limitations, not fixed:**
+  - If one function's name is a strict prefix of another's (`fn_add` and
+    `fn_add_numbers`), `FunctionNameState` commits to the shorter name as
+    soon as it is complete.
+  - Text is decoded one token at a time, and some tokens are only part of
+    a multi-byte UTF-8 character, so non-ASCII text such as accented
+    names can come out wrong.
+  - The model sometimes writes a JSON escape that is valid but not what it
+    meant, such as `\b` (a backspace) in a regex where `\\b` (a word
+    boundary) was intended. The grammar can't know the intent.
 
 ## Testing strategy
 
-Testing is split by what actually needs the real model versus what
-doesn't:
+There is no automated test suite. The project was tested by running it:
 
-- **Pure grammar logic** (`tests/test_number_state.py`,
-  `tests/test_string_state.py`, `tests/test_trie.py`,
-  `tests/test_decoder.py`) tests static, model-independent logic directly:
-  which strings are valid JSON number/string prefixes, trie traversal, and
-  logit masking. These caught the exponent-sign and escape-validation bugs
-  above without ever touching a model.
-- **End-to-end grammar tests** (`tests/test_integration.py`) exercise the
-  full `generate_function_call` pipeline against a small, deterministic
-  fake `llm_sdk` (`tests/stubs/llm_sdk/`, test-only, not part of the
-  submission): a character-level tokenizer with a mild logit bias toward
-  closing delimiters, so string/number generation terminates
-  deterministically instead of running forever on an untrained stub. These
-  confirm the *mechanics* (valid JSON, correct keys, correct types, zero-
-  and multi-parameter functions, all three value types) independently of
-  whether a real model would pick semantically correct values. One test
-  (`test_forced_tokens_skip_the_model_call`) spies on the number of model
-  calls made and asserts it stays small, as a regression guard for the
-  forced-token optimization described above.
-- **Manual driving scripts** (not included) were used during development
-  to print the token-by-token state transitions for a given prompt/model
-  pair — the fastest way to catch a grammar bug without spinning up the
-  real 0.6B model each time.
-- **Not yet covered by automated tests:** semantic accuracy of function
-  selection and argument extraction against the real Qwen3-0.6B model —
-  that requires the actual model weights and is validated by running
-  `make run` against `data/input/` and inspecting
-  `data/output/function_calling_results.json` by hand.
+- **The official prompts:** `make run` on the 11 prompts in `data/input/`,
+  checking `data/output/function_calls.json` by hand after every change.
+- **Edge-case input files:** extra definition and prompt files covering
+  negative and large numbers, decimals, `integer` parameters, booleans, a
+  function with no parameters, non-ASCII text, unsupported types
+  (`array`, `object`), definitions with missing fields, and missing,
+  empty or malformed input files.
+- **Consistency checks:** when the per-token string checks were moved to
+  startup, a script compared the precomputed lists with the old per-step
+  checks over the whole vocabulary; they allow exactly the same tokens.
+- **Token-by-token traces:** small driver scripts printed each generated
+  token, the active state and the allowed set, which is how the
+  regex-looping bug was diagnosed. `debug/inspect_negative_numbers.py` is
+  one of them.
+- **Static checks:** `make lint` and `make lint-strict` (flake8 and mypy
+  `--strict`) pass on `src/`.
 
 ## Example usage
 
 ```bash
 $ make run
-Wrote 5 function call(s) to data/output/function_calling_results.json
+Wrote 11 function call(s) to data/output/function_calls.json
 ```
 
-Given `data/input/function_calling_tests.json` containing:
+Given `data/input/function_calling_tests.json` containing, among others:
 
 ```json
 [
   { "prompt": "What is the sum of 2 and 3?" },
-  { "prompt": "Reverse the string 'hello'" }
+  { "prompt": "Reverse the string 'hello'" },
+  { "prompt": "Replace all vowels in 'Programming is fun' with asterisks" }
 ]
 ```
 
-`data/output/function_calling_results.json` will contain:
+`data/output/function_calls.json` contains:
 
 ```json
 [
   {
     "prompt": "What is the sum of 2 and 3?",
     "name": "fn_add_numbers",
-    "parameters": { "a": 2, "b": 3 }
+    "parameters": { "a": 2.0, "b": 3.0 }
   },
   {
     "prompt": "Reverse the string 'hello'",
     "name": "fn_reverse_string",
     "parameters": { "s": "hello" }
+  },
+  {
+    "prompt": "Replace all vowels in 'Programming is fun' with asterisks",
+    "name": "fn_substitute_string_with_regex",
+    "parameters": {
+      "source_string": "Programming is fun",
+      "regex": "([aeiouAEIOU])",
+      "replacement": "*****"
+    }
   }
 ]
+```
+
+A function with an unsupported type is reported and skipped:
+
+```text
+Warning: skipping function 'fn_matrix': parameter 'm' has unsupported type 'array'
 ```
 
 ## Resources
 
 - [JSON specification (RFC 8259)](https://www.rfc-editor.org/rfc/rfc8259)
-- [Qwen3 model card](https://huggingface.co/Qwen/Qwen3-0.6B)
-- Background reading on constrained/structured generation for LLMs (grammar-
-  and schema-constrained decoding, e.g. the general approach used by
-  libraries like Outlines and llama.cpp's GBNF grammars) — used only for
-  conceptual background, no external decoding library was used or allowed
-  in this project.
+- [Qwen3-0.6B model card](https://huggingface.co/Qwen/Qwen3-0.6B)
+- [Pydantic documentation](https://docs.pydantic.dev/)
+- [PEP 257, docstring conventions](https://peps.python.org/pep-0257/)
+- Background reading on constrained / structured generation for LLMs
+  (grammar- and schema-constrained decoding, as in Outlines or llama.cpp's
+  GBNF grammars), for concepts only: no external decoding library is used.
 
 **How AI was used:** Claude (Anthropic) was used throughout this project
-as a collaborative reviewer and pair-programmer: identifying and
-explaining specific bugs in the state machine logic (the missing
-parameter-loop/close logic in `ParameterEndState`, the number-termination
-bug in `NumberState`, the missing string opening quote in
-`ParameterValuePrefixState`, and the escape-validation and exponent-sign
-bugs), suggesting the `TokenTrie`-based approach for closed-vocabulary
-choices (function/parameter names, booleans), and helping design the test
-suite (including the deterministic fake `llm_sdk` stub used for
-model-independent testing). Every change was reviewed, tested, and
-understood before being kept — see "Challenges faced" above for the
-specific bugs this process caught, several of which only surfaced once
-actual tests were run rather than by inspection alone.
+as a reviewer and pair-programmer:
+
+- finding and explaining bugs in the state machine (the missing
+  parameter loop/close logic in `ParameterEndState`, the number
+  termination in `NumberState`, the missing string opening quote, and the
+  escape and exponent bugs);
+- suggesting the `TokenTrie` approach for closed sets (function and
+  parameter names, booleans);
+- reviewing the project against the subject;
+- fixing the `.gitignore` and lint setup;
+- profiling and speeding up generation (precomputed token lists, numpy
+  masking);
+- diagnosing and fixing the regex prompts that never finished;
+- adding `integer` support, skipping unsupported functions, casting
+  numbers to floats, and the default output filename;
+- writing missing docstrings and moving every class onto pydantic.
+
+Every change was reviewed, run against the real model and understood
+before being kept.
