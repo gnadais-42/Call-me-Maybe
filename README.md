@@ -163,6 +163,14 @@ JSON or not a JSON array.
   may write `2` for a `number` parameter, which `json.loads` reads as an
   int; the output writes `2.0`, like the subject's example. `integer`
   values stay ints.
+- **`\b` and `\f` in strings are turned back into text.** In a regex the
+  model writes `\b` for a word boundary, but JSON reads `\b` as a
+  backspace character. No function argument needs a backspace or a form
+  feed, so when writing the output those two characters become a
+  backslash followed by `b` or `f`, which is what the model meant: the
+  numbers prompt's regex comes out as `(\\b[0-9]+)\\b` and works with
+  `re.sub`. Banning the escapes in the grammar instead was tried and
+  failed: the model then chose `\n` and looped.
 - **One failing prompt never stops the run.** Any error while generating
   one prompt is reported as a warning and that prompt is skipped.
 
@@ -210,6 +218,10 @@ JSON or not a JSON array.
   state from the start of the value.
 - **A missing case in the exponent grammar.** Valid numbers like `1e+5`
   were rejected because digits after the exponent sign weren't handled.
+- **A regex that didn't work.** The numbers prompt's regex came out as
+  `\b...` in JSON, which is a backspace, not a word boundary. Banning the
+  escape made the model pick `\n` and loop, so the fix restores the text
+  when writing the output instead (see Design decisions).
 - **Regex prompts never finished.** Two problems in a row:
   - `StringState` accepted tokens with a quote *inside* them, such as
     `",`. The model closed the string in its own eyes, the grammar didn't,
@@ -235,9 +247,6 @@ JSON or not a JSON array.
   - Text is decoded one token at a time, and some tokens are only part of
     a multi-byte UTF-8 character, so non-ASCII text such as accented
     names can come out wrong.
-  - The model sometimes writes a JSON escape that is valid but not what it
-    meant, such as `\b` (a backspace) in a regex where `\\b` (a word
-    boundary) was intended. The grammar can't know the intent.
 
 ## Testing strategy
 

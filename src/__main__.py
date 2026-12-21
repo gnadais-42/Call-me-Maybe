@@ -20,37 +20,64 @@ DEFAULT_INPUT = "data/input/function_calling_tests.json"
 DEFAULT_OUTPUT = "data/output/function_calls.json"
 
 
+# Control characters that a JSON escape can produce but that no function
+# argument needs. The model writes `\b` in a regex meaning a word
+# boundary, but JSON reads `\b` as a backspace; turning such characters
+# back into the escape text gives the value the model meant.
+ESCAPE_TEXT_BY_CONTROL_CHAR = {"\b": "\\b", "\f": "\\f"}
+
+
+def restore_escape_text(value: str) -> str:
+    """Turn backspace and form feed characters back into `\\b` and `\\f`.
+
+    Banning those escapes in the grammar does not work: the model then
+    picks another escape, such as `\\n`, and loops. So it may write them,
+    and they are turned back into text here.
+
+    Args:
+        value: A string value decoded from the generated JSON.
+
+    Returns:
+        The value with each backspace replaced by a backslash and `b`, and
+        each form feed by a backslash and `f`.
+    """
+    for char, text in ESCAPE_TEXT_BY_CONTROL_CHAR.items():
+        value = value.replace(char, text)
+
+    return value
+
+
 def normalize_parameters(
     function: FunctionDefinition | None,
     parameters: dict[str, Any],
 ) -> dict[str, Any]:
-    """Give each parameter value the Python type its declared type implies.
+    """Give each parameter value the form its declared type implies.
 
-    The grammar may let the model write a "number" value without a
-    fraction (`2`), which json.loads turns into an int. The subject's
-    expected output writes numbers as floats (`2.0`), so every value of a
-    "number" parameter is cast to float. "integer" values stay ints, and
-    every other type is already right.
+    - The grammar may let the model write a "number" value without a
+      fraction (`2`), which json.loads turns into an int. The subject's
+      expected output writes numbers as floats (`2.0`), so every value of
+      a "number" parameter is cast to float. "integer" values stay ints.
+    - Backspace and form feed characters in strings are turned back into
+      the `\\b` and `\\f` the model meant (see restore_escape_text).
 
     Args:
         function: The definition of the called function, or None if the
-            name matches none of them (parameters are then left as is).
+            name matches none of them (numbers are then left as is).
         parameters: The parameters decoded from the generated JSON.
 
     Returns:
-        A new dict with the same keys, number values cast to float.
+        A new dict with the same keys and the normalized values.
     """
-    if function is None:
-        return dict(parameters)
-
     normalized: dict[str, Any] = {}
 
     for name, value in parameters.items():
-        parameter = function.parameters.get(name)
+        parameter = function.parameters.get(name) if function else None
         is_number = parameter is not None and parameter.type == "number"
 
         if is_number and isinstance(value, int) and not isinstance(value, bool):
             normalized[name] = float(value)
+        elif isinstance(value, str):
+            normalized[name] = restore_escape_text(value)
         else:
             normalized[name] = value
 
