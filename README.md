@@ -1,4 +1,4 @@
-*This project has been created as part of the 42 curriculum by gnadais.*
+*This project has been created as part of the 42 curriculum by gnadais-.*
 
 # call me maybe — Function calling via constrained decoding
 

@@ -1,3 +1,0 @@
-# Store and check out every text file with LF endings, so Windows git,
-# WSL git and the Linux machines used for evaluation all agree.
-* text=auto eol=lf
