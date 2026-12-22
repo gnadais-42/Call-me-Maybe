@@ -125,7 +125,7 @@ def run(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        model = Small_LLM_Model()
+        model = Small_LLM_Model(device="cpu")
     except Exception as error:  # SDK init failures are not ours to predict
         print(f"Error: could not load the language model: {error}", file=sys.stderr)
         return 1
