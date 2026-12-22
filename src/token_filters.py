@@ -26,8 +26,8 @@ def is_string_token(text: str, open_escape: bool) -> bool:
     A token is rejected if it contains:
       - a raw control character (below U+0020, newlines and tabs
         included: JSON requires them escaped),
-      - an unescaped `"`, which would close the string (closing is only
-        done through the exact `"` token, see StringState),
+      - an unescaped `"`, which would close the string (tokens that
+        close it are handled by split_at_closing_quote and StringState),
       - a backslash followed by a character that is not a JSON escape.
 
     A trailing backslash is accepted: the next token finishes the escape.
@@ -56,6 +56,45 @@ def is_string_token(text: str, open_escape: bool) -> bool:
             return False
 
     return True
+
+
+def split_at_closing_quote(
+    text: str,
+    open_escape: bool,
+) -> tuple[str, str] | None:
+    """Split a token at the unescaped quote that would close a string.
+
+    The tokenizer often merges a string's last characters, its closing
+    quote and what follows into one token, such as `)",` or `!"\n`. This
+    finds that quote and checks that the part before it is valid string
+    content.
+
+    Args:
+        text: The token's decoded text.
+        open_escape: Whether the string so far ends in an unfinished
+            backslash escape.
+
+    Returns:
+        (content, after) for the text before and after the closing quote,
+        or None if the token has no unescaped quote, or if the content
+        before it is not valid inside a string.
+    """
+    escaped = open_escape
+
+    for index, char in enumerate(text):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            content = text[:index]
+
+            if not is_string_token(content, open_escape):
+                return None
+
+            return content, text[index + 1:]
+
+    return None
 
 
 def is_number_token(text: str) -> bool:

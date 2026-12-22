@@ -22,6 +22,8 @@ class TokenCache(BaseModel):
             ends in an unfinished backslash escape.
         number_token_ids: Tokens made only of number characters, the only
             candidates NumberState needs to check.
+        quote_token_ids: Tokens containing a `"`, the only candidates
+            that can open or close a string value.
     """
 
     token_text: dict[int, str]
@@ -29,6 +31,7 @@ class TokenCache(BaseModel):
     string_token_ids: list[int]
     string_token_ids_after_escape: list[int]
     number_token_ids: list[int]
+    quote_token_ids: list[int]
 
 
 def build_token_cache(model: Small_LLM_Model) -> TokenCache:
@@ -54,6 +57,7 @@ def build_token_cache(model: Small_LLM_Model) -> TokenCache:
     string_token_ids: list[int] = []
     string_token_ids_after_escape: list[int] = []
     number_token_ids: list[int] = []
+    quote_token_ids: list[int] = []
 
     for token_id in vocabulary.values():
         text = model.decode([token_id])
@@ -69,12 +73,16 @@ def build_token_cache(model: Small_LLM_Model) -> TokenCache:
         if is_number_token(text):
             number_token_ids.append(token_id)
 
+        if '"' in text:
+            quote_token_ids.append(token_id)
+
     return TokenCache(
         token_text=token_text,
         token_ids_by_text=token_ids_by_text,
         string_token_ids=string_token_ids,
         string_token_ids_after_escape=string_token_ids_after_escape,
         number_token_ids=number_token_ids,
+        quote_token_ids=quote_token_ids,
     )
 
 

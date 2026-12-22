@@ -16,15 +16,14 @@ class ParameterValuePrefixState(State):
     """Forces the fixed text after a parameter name, then dispatches to the
     value state matching that parameter's declared type.
 
-    For string-typed parameters, the forced text includes the value's
-    opening quote (`": "` rather than `": `). Nothing else in the grammar
-    emits it: StringState only ever emits the closing quote (via its own
-    terminator logic), so without this, string values would come out with
-    a single unbalanced quote instead of a proper opening/closing pair --
-    invalid JSON despite "constrained" decoding.
+    For string-typed parameters, only `":` is forced: StringState writes
+    the opening quote itself, as part of the value's first token. The
+    tokenizer usually merges that quote with the value's first characters
+    (` "/` for "/home/..."), so forcing a bare ` "` here made the model
+    drop them.
 
-    For number- and integer-typed parameters, the trailing space is deliberately *not*
-    forced (`":` rather than `": `). JSON doesn't require it -- `"a":-2` is
+    For number- and integer-typed parameters, the trailing space is
+    deliberately *not* forced (`":` rather than `": `). JSON doesn't require it -- `"a":-2` is
     exactly as valid as `"a": -2` -- and forcing it as part of an isolated,
     context-free encode() call turned out to actively hurt: it consumes
     the space as its own token before the model gets a turn, meaning a
@@ -51,9 +50,7 @@ class ParameterValuePrefixState(State):
 
         parameter_type = self._parameter_type()
 
-        if parameter_type == "string":
-            prefix_text = '": "'
-        elif parameter_type in ("number", "integer"):
+        if parameter_type in ("string", "number", "integer"):
             prefix_text = '":'
         else:
             prefix_text = '": '

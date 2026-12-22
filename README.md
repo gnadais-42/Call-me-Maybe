@@ -143,14 +143,18 @@ JSON or not a JSON array.
   `42`. So once the value is complete, `NumberState` also offers the first
   token of whatever comes next (a comma or the closing braces) and lets
   the model's logits decide whether to keep extending the number or stop.
-- **Strings may close with a merged token.** Qwen's tokenizer usually
-  writes the end of a JSON string as one token, such as `",` or `"\n`,
-  and ranks a bare `"` very low at that point. `StringState` therefore
-  accepts a closing token whose text after the quote is the start of the
-  fixed text that comes next, and `ParameterEndState` only forces the
-  rest. Any other token containing an unescaped quote is never allowed. A
-  64-token cap per string (`MAX_STRING_TOKENS`) forces the string closed
-  as a safety net.
+- **Strings open and close with merged tokens.** Qwen's tokenizer
+  rarely writes a string's quotes as tokens of their own: it writes
+  ` "/` + `home` + ... + `.json` + `",\n`, or `(1, 2, 3` + `)",\n`.
+  Forcing a bare quote at either end cut characters off the value
+  (`/home/...` came out as `home/...`, the `)` was lost) or made the model
+  keep writing instead of stopping. So `StringState` writes both quotes
+  itself: its first token is an optional space and `"` followed by
+  content, and it may close with any token whose text is valid content,
+  then `"`, then the start of the fixed text that comes next.
+  `ParameterEndState` only forces the rest. Any other token containing an
+  unescaped quote is never allowed. A 64-token cap per string
+  (`MAX_STRING_TOKENS`) forces the string closed as a safety net.
 - **Per-token checks run once, not at every step.** Whether a token can
   appear inside a string or a number depends only on its own text, so
   those checks run once at startup (`token_filters.py`), and each step
